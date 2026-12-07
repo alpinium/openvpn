@@ -1,0 +1,61 @@
+services:
+  openvpn:
+    build: .
+    image: local/openvpn:trixie
+    container_name: openvpn
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SETUID
+      - SETGID
+      - SETPCAP
+      - KILL
+      - NET_BIND_SERVICE
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    ports:
+      - "${OVPN_UDP_PORT:-1194}:1194/udp"
+      - "${OVPN_TCP_PORT:-1194}:1194/tcp"
+    environment:
+      OVPN_SERVER: ${OVPN_SERVER:?set OVPN_SERVER in .env to the public hostname or IP of this server}
+      OVPN_PROTOS: ${OVPN_PROTOS:-udp tcp}
+      OVPN_UDP_PORT: ${OVPN_UDP_PORT:-1194}
+      OVPN_TCP_PORT: ${OVPN_TCP_PORT:-1194}
+      OVPN_UDP_NETWORK: ${OVPN_UDP_NETWORK:-10.8.0.0}
+      OVPN_TCP_NETWORK: ${OVPN_TCP_NETWORK:-10.9.0.0}
+      OVPN_NETMASK: ${OVPN_NETMASK:-255.255.255.0}
+      OVPN_DNS: ${OVPN_DNS:-docker}
+      OVPN_DNS_SEARCH: ${OVPN_DNS_SEARCH:-}
+      OVPN_NAT: ${OVPN_NAT:-1}
+      EASYRSA_CA_EXPIRE: ${EASYRSA_CA_EXPIRE:-7300}
+      EASYRSA_CERT_EXPIRE: ${EASYRSA_CERT_EXPIRE:-3650}
+    networks:
+      openvpn:
+        gw_priority: 1
+      external:
+    volumes:
+      - openvpn_data:/etc/openvpn
+
+networks:
+  openvpn:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${OPENVPN_NETWORK_SUBNET:?set OPENVPN_NETWORK_SUBNET in .env (e.g. 172.30.0.0/24)}
+          gateway: ${OPENVPN_NETWORK_GATEWAY:?set OPENVPN_NETWORK_GATEWAY in .env (e.g. 172.30.0.1)}
+  external:
+    external: true
+    name: ${OPENVPN_EXTERNAL_NETWORK:?set OPENVPN_EXTERNAL_NETWORK in .env to the network of the other compose project}
+
+volumes:
+  openvpn_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${OPENVPN_DATA_DIR:?set OPENVPN_DATA_DIR in .env to an existing absolute path}

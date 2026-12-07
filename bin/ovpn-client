@@ -1,0 +1,72 @@
+#!/bin/bash
+# Usage: docker compose exec openvpn ovpn-client <name> [tcp|udp|"udp tcp"] > <name>.ovpn
+#   Default protocol is tcp. With "udp tcp" the client tries UDP first and
+#   falls back to TCP (after 10 s) when UDP is blocked.
+set -euo pipefail
+
+function EnsureClientCert()
+{
+    local NAME="$1"
+
+    if [ ! -f "$EASYRSA_PKI/issued/$NAME.crt" ]
+    then
+        easyrsa build-client-full "$NAME" nopass >&2
+    fi
+}
+
+function RemoteLines()
+{
+    local PROTO
+
+    for PROTO in "$@"
+    do
+        case "$PROTO" in
+            udp) echo "remote $OVPN_SERVER $OVPN_UDP_PORT udp" ;;
+            tcp) echo "remote $OVPN_SERVER $OVPN_TCP_PORT tcp" ;;
+            *)
+                echo "ERROR: unknown protocol '$PROTO'" >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+function Main()
+{
+    local NAME="${1:?usage: ovpn-client <name> [tcp|udp|\"udp tcp\"]}"
+    local PROTOS="${2:-tcp}"
+    local REMOTES
+
+    # shellcheck disable=SC2086 # word splitting of the protocol list is intended
+    REMOTES=$(RemoteLines $PROTOS)
+    EnsureClientCert "$NAME"
+
+    cat <<EOF
+client
+dev tun
+$REMOTES
+server-poll-timeout 10
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+tls-version-min 1.2
+data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
+verb 3
+<ca>
+$(openssl x509 -in "$EASYRSA_PKI/ca.crt")
+</ca>
+<cert>
+$(openssl x509 -in "$EASYRSA_PKI/issued/$NAME.crt")
+</cert>
+<key>
+$(cat "$EASYRSA_PKI/private/$NAME.key")
+</key>
+<tls-crypt>
+$(cat "$EASYRSA_PKI/tc.key")
+</tls-crypt>
+EOF
+}
+
+Main "$@"

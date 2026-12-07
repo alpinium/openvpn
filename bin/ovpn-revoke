@@ -1,0 +1,45 @@
+#!/bin/bash
+# Usage: docker compose exec -T openvpn ovpn-revoke <name>
+#   Revokes the certificate of <name>, publishes the new CRL and removes the
+#   user's key and request, so the name can be issued again with ovpn-client.
+set -euo pipefail
+
+CRL_FILE=/etc/openvpn/server/crl.pem
+
+function PublishCrl()
+{
+    easyrsa gen-crl
+    install -m 644 "$EASYRSA_PKI/crl.pem" "$CRL_FILE.tmp"
+    mv -f "$CRL_FILE.tmp" "$CRL_FILE"
+}
+
+# easyrsa revoke moves only the certificate; the leftover request would block
+# issuing a new certificate under the same name, the key is useless now
+function RemoveLeftovers()
+{
+    local NAME="$1"
+
+    rm -f \
+        "$EASYRSA_PKI/reqs/$NAME.req" \
+        "$EASYRSA_PKI/private/$NAME.key" \
+        "$EASYRSA_PKI/inline/private/$NAME.inline" \
+        "$EASYRSA_PKI/inline/$NAME.inline"
+}
+
+function Main()
+{
+    local NAME="${1:?usage: ovpn-revoke <name>}"
+
+    if [ "$NAME" = "server" ]
+    then
+        echo "ERROR: refusing to revoke the server certificate" >&2
+        exit 1
+    fi
+
+    easyrsa revoke "$NAME"
+    PublishCrl
+    RemoveLeftovers "$NAME"
+    echo "Revoked '$NAME' (CRL is re-read on every new connection)."
+}
+
+Main "$@"

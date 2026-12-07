@@ -1,0 +1,51 @@
+#!/bin/bash
+# Usage: docker compose exec -T openvpn ovpn-list
+#   Lists client certificates: name, status (valid / revoked / expired),
+#   expiry date and revocation date. The server certificate is not listed.
+set -euo pipefail
+
+# 361204133520Z -> 2036-12-04
+function FormatDate()
+{
+    local DATE="$1"
+
+    if [ -z "$DATE" ]
+    then
+        echo "-"
+        return
+    fi
+    echo "20${DATE:0:2}-${DATE:2:2}-${DATE:4:2}"
+}
+
+function Main()
+{
+    local STATUS
+    local EXPIRES
+    local REVOKED
+    local SUBJECT
+    local NAME
+
+    printf "%-30s %-8s %-11s %s\n" "NAME" "STATUS" "EXPIRES" "REVOKED"
+
+    # index.txt: status, expiry, revocation[,reason], serial, file, subject (tab separated);
+    # tabs are turned into "|" because read would merge empty tab separated fields
+    while IFS='|' read -r STATUS EXPIRES REVOKED _ _ SUBJECT
+    do
+        NAME="${SUBJECT#*/CN=}"
+        NAME="${NAME%%/*}"
+        if [ "$NAME" = "server" ]
+        then
+            continue
+        fi
+
+        case "$STATUS" in
+            V) STATUS="valid" ;;
+            R) STATUS="revoked" ;;
+            E) STATUS="expired" ;;
+        esac
+
+        printf "%-30s %-8s %-11s %s\n" "$NAME" "$STATUS" "$(FormatDate "$EXPIRES")" "$(FormatDate "${REVOKED%%,*}")"
+    done < <(tr '\t' '|' < "$EASYRSA_PKI/index.txt") | sort
+}
+
+Main "$@"

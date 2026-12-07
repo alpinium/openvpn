@@ -1,0 +1,5 @@
+# Only Dockerfile, entrypoint.sh and bin/ are needed in the build context
+*
+!Dockerfile
+!entrypoint.sh
+!bin/

@@ -1,0 +1,5 @@
+# Client profiles contain private keys
+*.ovpn
+
+# Local configuration (see .env.template)
+.env

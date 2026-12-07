@@ -1,0 +1,267 @@
+name: Build image
+
+# PR          - build + smoke test (amd64 and arm64), no push
+# push main   - build + smoke test + push as a multi-arch image (amd64 + arm64)
+# manual      - rebuild (e.g. to pick up Debian / OpenVPN security updates)
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+# Images are pushed to GHCR (GitHub organization) and to Docker Hub (organization alpiniumtech).
+# Docker Hub login uses repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN.
+env:
+  GHCR_IMAGE: ghcr.io/${{ github.repository }}
+  DOCKERHUB_IMAGE: docker.io/alpiniumtech/${{ github.event.repository.name }}
+  PUSH: ${{ github.event_name != 'pull_request' }}
+  DEBIAN_CODENAME: trixie
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.prepare.outputs.include }}
+      platforms: ${{ steps.prepare.outputs.platforms }}
+      created: ${{ steps.prepare.outputs.created }}
+    steps:
+      # Each platform is built natively on its own runner,
+      # the results are then merged into a single multi-arch manifest
+      - name: Platforms and build date
+        id: prepare
+        run: |
+          PLATFORMS='[
+            {"platform": "linux/amd64", "arch": "amd64", "runner": "ubuntu-24.04"},
+            {"platform": "linux/arm64", "arch": "arm64", "runner": "ubuntu-24.04-arm"}
+          ]'
+          {
+            echo "include=$(echo "$PLATFORMS" | jq -c '.')"
+            echo "platforms=$(echo "$PLATFORMS" | jq -c '[.[].platform]')"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.include) }}
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Compute image names
+        id: meta
+        run: |
+          GHCR_IMAGE="${GHCR_IMAGE,,}"            # registries require lowercase
+          DOCKERHUB_IMAGE="${DOCKERHUB_IMAGE,,}"
+          echo "IMAGES=${GHCR_IMAGE},${DOCKERHUB_IMAGE}" >> "$GITHUB_OUTPUT"
+
+      # Image labels come from labels_script.sh (shared with debug_script.sh).
+      # The Debian point release and OpenVPN version are read from the base image,
+      # the smoke test checks that they match the built image
+      - name: Compute labels
+        id: labels
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          VCS_REF: ${{ github.sha }}
+          BUILD_DATE: ${{ needs.prepare.outputs.created }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          LABELS=$(bash ./labels_script.sh)
+          echo "$LABELS"
+          {
+            echo 'LABELS<<LABELS_EOF'
+            echo "$LABELS"
+            echo 'LABELS_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build (${{ matrix.arch }}, for test)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          pull: true
+          platforms: ${{ matrix.platform }}
+          tags: test-image
+          build-args: |
+            DEBIAN_CODENAME=${{ env.DEBIAN_CODENAME }}
+          labels: ${{ steps.labels.outputs.labels }}
+          cache-from: type=gha,scope=${{ env.DEBIAN_CODENAME }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ env.DEBIAN_CODENAME }}-${{ matrix.arch }}
+
+      # Static checks + a real server with TCP and UDP clients (smoke_test.sh, shared with debug_script.sh)
+      - name: Smoke test
+        run: bash ./smoke_test.sh test-image "${{ matrix.platform }}"
+
+      - name: Login to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # The single-platform image is pushed by digest only (untagged) to both registries,
+      # tags are applied to the multi-arch manifest in the "merge" job
+      - name: Push by digest (${{ matrix.arch }})
+        id: push
+        if: env.PUSH == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          pull: true
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,"name=${{ steps.meta.outputs.images }}",push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            DEBIAN_CODENAME=${{ env.DEBIAN_CODENAME }}
+          labels: ${{ steps.labels.outputs.labels }}
+          cache-from: type=gha,scope=${{ env.DEBIAN_CODENAME }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ env.DEBIAN_CODENAME }}-${{ matrix.arch }}
+
+      - name: Export digest
+        if: env.PUSH == 'true'
+        run: |
+          DIGEST="${{ steps.push.outputs.digest }}"
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Multi-arch manifest
+    needs: [prepare, build]
+    # Published only when every platform was built and tested
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v7
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Image tags for commit a1b2c3d (OpenVPN 2.6.14, trixie), in both registries:
+      #   2.6.14-trixie-a1b2c3d   - specific commit
+      #   2.6.14-trixie           - latest build of the given OpenVPN version
+      #   2.6-trixie              - latest OpenVPN patch version
+      #   trixie, latest          - latest build
+      # The OpenVPN version and the index annotations are taken from the labels
+      # of the pushed platform images (all platforms must carry the same version)
+      - name: Create multi-arch manifest
+        id: manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          GHCR_IMAGE="${GHCR_IMAGE,,}"            # registries require lowercase
+          DOCKERHUB_IMAGE="${DOCKERHUB_IMAGE,,}"
+          SHA="${GITHUB_SHA::7}"
+
+          EXPECTED=$(echo '${{ needs.prepare.outputs.platforms }}' | jq 'length')
+          FOUND=$(find . -mindepth 1 -maxdepth 1 -type f | wc -l)
+          if [ "$FOUND" -ne "$EXPECTED" ]; then
+            echo "Found ${FOUND} of ${EXPECTED} platforms, manifest will not be created"
+            exit 1
+          fi
+
+          SOURCES=()
+          for DIGEST in *; do
+            SOURCES+=("${GHCR_IMAGE}@sha256:${DIGEST}")
+          done
+
+          PACKAGE_VERSIONS=()
+          for SOURCE in "${SOURCES[@]}"; do
+            PACKAGE_VERSIONS+=("$(docker buildx imagetools inspect "$SOURCE" \
+              --format '{{ index .Image.Config.Labels "openvpn.package-version" }}')")
+          done
+          if [ "$(printf '%s\n' "${PACKAGE_VERSIONS[@]}" | sort -u | wc -l)" -ne 1 ]; then
+            echo "Platforms carry different OpenVPN versions: ${PACKAGE_VERSIONS[*]}"
+            exit 1
+          fi
+
+          LABELS=$(docker buildx imagetools inspect "${SOURCES[0]}" --format '{{ json .Image.Config.Labels }}')
+          OPENVPN_VERSION=$(echo "$LABELS" | jq -r '."openvpn.version"')
+          OPENVPN_MINOR="${OPENVPN_VERSION%.*}"
+
+          TAG_ARGS=()
+          TAGS=()
+          for IMAGE in "$GHCR_IMAGE" "$DOCKERHUB_IMAGE"; do
+            for TAG in \
+              "${OPENVPN_VERSION}-${DEBIAN_CODENAME}-${SHA}" \
+              "${OPENVPN_VERSION}-${DEBIAN_CODENAME}" \
+              "${OPENVPN_MINOR}-${DEBIAN_CODENAME}" \
+              "${DEBIAN_CODENAME}" \
+              "latest"; do
+              TAG_ARGS+=(-t "${IMAGE}:${TAG}")
+              TAGS+=("${IMAGE}:${TAG}")
+            done
+          done
+
+          ANNOTATION_ARGS=()
+          while read -r LABEL; do
+            ANNOTATION_ARGS+=(--annotation "index:${LABEL}")
+          done < <(echo "$LABELS" | jq -r 'to_entries[] | "\(.key)=\(.value)"')
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${ANNOTATION_ARGS[@]}" "${SOURCES[@]}"
+
+          docker buildx imagetools inspect "${TAGS[0]}"
+          DIGEST=$(docker buildx imagetools inspect "${TAGS[0]}" --format '{{ json .Manifest }}' | jq -r '.digest')
+          {
+            echo "DIGEST=${DIGEST}"
+            echo "OPENVPN_VERSION=${OPENVPN_VERSION}"
+            echo "TAGS=$(IFS=','; echo "${TAGS[*]}")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        run: |
+          # Backticks in sed are Markdown code spans, not command substitution
+          # shellcheck disable=SC2016
+          {
+            echo "### OpenVPN ${{ steps.manifest.outputs.openvpn_version }} / Debian ${DEBIAN_CODENAME}"
+            echo
+            echo "- commit: \`${{ github.sha }}\`"
+            echo "- digest: \`${{ steps.manifest.outputs.digest }}\`"
+            echo "- platforms: \`$(echo '${{ needs.prepare.outputs.platforms }}' | jq -r 'join(", ")')\`"
+            echo "${{ steps.manifest.outputs.tags }}" | tr ',' '\n' | sed 's/.*/- `&`/'
+          } >> "$GITHUB_STEP_SUMMARY"
