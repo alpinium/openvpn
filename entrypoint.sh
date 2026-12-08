@@ -35,6 +35,15 @@ function ServerIpFor()
     echo "$(( (IP_NUMBER >> 24) & 255 )).$(( (IP_NUMBER >> 16) & 255 )).$(( (IP_NUMBER >> 8) & 255 )).$(( IP_NUMBER & 255 ))"
 }
 
+# Netmask for a prefix length, e.g. 24 -> 255.255.255.0
+function PrefixToNetmask()
+{
+    local PREFIX="$1"
+    local MASK=$(( (0xFFFFFFFF << (32 - PREFIX)) & 0xFFFFFFFF ))
+
+    echo "$(( (MASK >> 24) & 255 )).$(( (MASK >> 16) & 255 )).$(( (MASK >> 8) & 255 )).$(( MASK & 255 ))"
+}
+
 # DNS settings pushed to clients of a protocol
 function DnsPushLines()
 {
@@ -51,6 +60,10 @@ function DnsPushLines()
         for DNS in $OVPN_DNS
         do
             echo "push \"dhcp-option DNS $DNS\""
+            # Clients don't send all traffic through the tunnel, so the DNS
+            # server needs its own route (block-outside-dns would block it
+            # outside the tunnel on Windows)
+            echo "push \"route $DNS 255.255.255.255\""
         done
     fi
 
@@ -140,7 +153,6 @@ crl-verify $CRL_FILE
 tls-version-min 1.2
 data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
 
-push "redirect-gateway def1 bypass-dhcp"
 $(DnsPushLines "$PROTO")
 
 keepalive 10 120
@@ -156,6 +168,28 @@ EOF
             echo "explicit-exit-notify 1"
         fi
     } > "$CONF"
+}
+
+# Routes to the Docker networks the container is attached to, pushed to clients
+# as openvpn arguments: detected on every start, so they follow changes of the
+# networks without regenerating the server configs
+function RouteArgs()
+{
+    local SUBNET
+    local KEYWORD
+    local DEV
+    local REST
+
+    # e.g. "172.30.0.0/24 dev eth0 proto kernel scope link src 172.30.0.2"
+    while read -r SUBNET KEYWORD DEV REST
+    do
+        if [ "$KEYWORD" != "dev" ] || [[ "$DEV" == tun* ]] || [[ "$SUBNET" != */* ]]
+        then
+            continue
+        fi
+        echo "--push"
+        echo "route ${SUBNET%/*} $(PrefixToNetmask "${SUBNET#*/}")"
+    done < <(ip -4 -o route show scope link)
 }
 
 # Client traffic leaving the container through any interface except the tunnels
@@ -186,7 +220,7 @@ function CheckForwarding()
 {
     if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != "1" ]
     then
-        echo "WARNING: net.ipv4.ip_forward=0, clients won't reach the internet" >&2
+        echo "WARNING: net.ipv4.ip_forward=0, clients won't reach the Docker networks nor the internet" >&2
     fi
 }
 
@@ -223,6 +257,18 @@ function RunServers()
 {
     local PROTO
     local RC
+    local ROUTE_ARGS=()
+    local ARG
+    local I
+
+    while read -r ARG
+    do
+        ROUTE_ARGS+=("$ARG")
+    done < <(RouteArgs)
+    for (( I = 1; I < ${#ROUTE_ARGS[@]}; I += 2 ))
+    do
+        echo ">> Pushing to clients: ${ROUTE_ARGS[$I]}"
+    done
 
     trap StopServers TERM INT
 
@@ -233,7 +279,7 @@ function RunServers()
 
     for PROTO in $OVPN_PROTOS
     do
-        openvpn --config "$CONF_DIR/$PROTO.conf" > >(sed -u "s/^/[$PROTO] /") 2>&1 &
+        openvpn --config "$CONF_DIR/$PROTO.conf" "${ROUTE_ARGS[@]}" > >(sed -u "s/^/[$PROTO] /") 2>&1 &
         PIDS+=($!)
     done
 

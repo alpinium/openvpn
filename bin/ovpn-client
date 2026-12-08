@@ -1,7 +1,9 @@
 #!/bin/bash
-# Usage: docker compose exec openvpn ovpn-client <name> [tcp|udp|"udp tcp"] > <name>.ovpn
+# Usage: docker compose exec openvpn ovpn-client [--gateway] <name> [tcp|udp|"udp tcp"] > <name>.ovpn
 #   Default protocol is tcp. With "udp tcp" the client tries UDP first and
 #   falls back to TCP (after 10 s) when UDP is blocked.
+#   By default only the Docker networks of the server go through the VPN;
+#   --gateway sends all client traffic (internet too) through it.
 set -euo pipefail
 
 function EnsureClientCert()
@@ -31,11 +33,36 @@ function RemoteLines()
     done
 }
 
+function Usage()
+{
+    echo "usage: ovpn-client [--gateway] <name> [tcp|udp|\"udp tcp\"]" >&2
+    exit 1
+}
+
 function Main()
 {
-    local NAME="${1:?usage: ovpn-client <name> [tcp|udp|\"udp tcp\"]}"
-    local PROTOS="${2:-tcp}"
+    local GATEWAY=""
+    local NAME
+    local PROTOS
     local REMOTES
+
+    while [ $# -gt 0 ]
+    do
+        case "$1" in
+            -g|--gateway)
+                GATEWAY="redirect-gateway def1 bypass-dhcp"
+                shift
+                ;;
+            -*) Usage ;;
+            *) break ;;
+        esac
+    done
+    if [ $# -lt 1 ] || [ $# -gt 2 ]
+    then
+        Usage
+    fi
+    NAME="$1"
+    PROTOS="${2:-tcp}"
 
     # shellcheck disable=SC2086 # word splitting of the protocol list is intended
     REMOTES=$(RemoteLines $PROTOS)
@@ -53,6 +80,7 @@ persist-tun
 remote-cert-tls server
 tls-version-min 1.2
 data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
+$GATEWAY
 verb 3
 <ca>
 $(openssl x509 -in "$EASYRSA_PKI/ca.crt")

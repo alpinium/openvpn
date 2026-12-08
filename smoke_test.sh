@@ -18,6 +18,7 @@ PLATFORM="${2:-}"
 
 PREFIX="ovpn-smoke-$$"
 NETWORK="$PREFIX"
+APP_NETWORK="${PREFIX}-app"
 SERVER="${PREFIX}-server"
 WORK_DIR=$(mktemp -d)
 PLATFORM_ARGS=()
@@ -31,7 +32,7 @@ fi
 function Cleanup()
 {
     docker rm -f -v "$SERVER" "${PREFIX}-tcp" "${PREFIX}-udp" > /dev/null 2>&1 || true
-    docker network rm "$NETWORK" > /dev/null 2>&1 || true
+    docker network rm "$NETWORK" "$APP_NETWORK" > /dev/null 2>&1 || true
     rm -rf "$WORK_DIR"
 }
 
@@ -108,12 +109,49 @@ function Resolve()
     docker exec "$1" bash -c "echo 'nameserver $2' > /etc/resolv.conf && getent hosts '$3'"
 }
 
+# NotLogContains <CONTAINER> <PATTERN> - the pattern is not in the log
+function NotLogContains()
+{
+    ! docker logs "$1" 2>&1 | grep -qE "$2"
+}
+
+# DefaultViaTun <CONTAINER> - the client sends all traffic through the tunnel
+function DefaultViaTun()
+{
+    grep -q "dev tun0" <<< "$(docker exec "$1" ip -4 route show 0.0.0.0/1)"
+}
+
+function NoDefaultViaTun()
+{
+    ! DefaultViaTun "$1"
+}
+
+# RoutedViaTun <CONTAINER> <IP> - the client sends traffic for the address through the tunnel
+function RoutedViaTun()
+{
+    grep -q "dev tun0" <<< "$(docker exec "$1" ip -4 route get "$2")"
+}
+
+# Reaches <CONTAINER> <IP> <PORT> - the client opens a TCP connection to the address
+function Reaches()
+{
+    docker exec "$1" timeout 5 bash -c ": > /dev/tcp/$2/$3"
+}
+
+# StartClient <NAME> <PROTO> [OVPN_CLIENT_OPTION...]
+#   The clients share the Docker network with the server, unlike real clients
+#   (they connect to a public address); the pushed route to that network would
+#   send their connection to the server into the tunnel, so they ignore it
 function StartClient()
 {
     local NAME="$1"
     local PROTO="$2"
 
-    docker exec "$SERVER" ovpn-client "$NAME" "$PROTO" > "${WORK_DIR}/${NAME}.ovpn" 2>/dev/null
+    shift 2
+    {
+        docker exec "$SERVER" ovpn-client "$@" "$NAME" "$PROTO" 2>/dev/null
+        echo "pull-filter ignore \"route ${SUBNET%/*} \""
+    } > "${WORK_DIR}/${NAME}.ovpn"
     docker run -d --name "${PREFIX}-${NAME}" --network "$NETWORK" "${PLATFORM_ARGS[@]}" \
         --cap-add NET_ADMIN --device /dev/net/tun \
         -v "${WORK_DIR}/${NAME}.ovpn:/client.ovpn:ro" \
@@ -145,10 +183,18 @@ function StaticChecks()
 
 function FunctionalChecks()
 {
-    docker network create "$NETWORK" > /dev/null
+    local SUBNET
+    local APP_SUBNET
+    local SERVER_APP_IP
 
-    # Same privileges as docker-compose.yml
-    docker run -d --name "$SERVER" --network "$NETWORK" "${PLATFORM_ARGS[@]}" \
+    docker network create "$NETWORK" > /dev/null
+    docker network create "$APP_NETWORK" > /dev/null
+    SUBNET=$(docker network inspect --format '{{ (index .IPAM.Config 0).Subnet }}' "$NETWORK")
+    APP_SUBNET=$(docker network inspect --format '{{ (index .IPAM.Config 0).Subnet }}' "$APP_NETWORK")
+
+    # Same privileges as docker-compose.yml, also attached to a second network
+    # (like OPENVPN_EXTERNAL_NETWORK) the clients are not in
+    docker create --name "$SERVER" --network "$NETWORK" "${PLATFORM_ARGS[@]}" \
         --cap-drop ALL \
         --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SETUID --cap-add SETGID \
         --cap-add SETPCAP --cap-add KILL --cap-add NET_BIND_SERVICE \
@@ -157,6 +203,9 @@ function FunctionalChecks()
         -e OVPN_SERVER="$SERVER" \
         -e OVPN_DNS_SEARCH="$NETWORK" \
         "$IMAGE" > /dev/null
+    docker network connect "$APP_NETWORK" "$SERVER"
+    docker start "$SERVER" > /dev/null
+    SERVER_APP_IP=$(docker inspect --format "{{ (index .NetworkSettings.Networks \"$APP_NETWORK\").IPAddress }}" "$SERVER")
 
     Check "server starts (UDP + TCP)" \
         WaitFor 120 LogContains "$SERVER" "Initialization Sequence Completed" 2
@@ -166,10 +215,18 @@ function FunctionalChecks()
     fi
 
     StartClient tcp tcp
-    StartClient udp udp
+    StartClient udp udp --gateway
     Check "TCP client connects" WaitFor 60 TunAddress "${PREFIX}-tcp" "10.9.0."
     Check "UDP client connects" WaitFor 60 TunAddress "${PREFIX}-udp" "10.8.0."
 
+    Check "routes to both Docker networks are pushed" \
+        LogContains "${PREFIX}-tcp" "route ${SUBNET%/*} .*route ${APP_SUBNET%/*} |route ${APP_SUBNET%/*} .*route ${SUBNET%/*} "
+    Check "other Docker network is routed through the VPN" RoutedViaTun "${PREFIX}-tcp" "$SERVER_APP_IP"
+    Check "client reaches the other Docker network" \
+        Reaches "${PREFIX}-tcp" "$SERVER_APP_IP" 1194
+    Check "default gateway is not pushed" NotLogContains "${PREFIX}-tcp" "redirect-gateway"
+    Check "client without --gateway keeps its default route" NoDefaultViaTun "${PREFIX}-tcp"
+    Check "client with --gateway routes everything through the VPN" DefaultViaTun "${PREFIX}-udp"
     Check "search domain is pushed" LogContains "${PREFIX}-tcp" "dhcp-option DOMAIN-SEARCH ${NETWORK}"
     Check "block-outside-dns is pushed (Windows)" LogContains "${PREFIX}-tcp" "block-outside-dns"
     Check "VPN DNS resolves a container name" Resolve "${PREFIX}-tcp" 10.9.0.1 "$SERVER"
